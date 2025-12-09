@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Three.js 手势粒子交互系统</title>
+    <!-- 1. 引入 Three.js 核心库 (必须加在这里) -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; font-family: 'Segoe UI', sans-serif; }
+        
+        #video-container {
+            position: absolute;
+            bottom: 20px; left: 20px;
+            width: 160px; height: 120px;
+            border: 2px solid rgba(255,255,255,0.3);
+            border-radius: 8px;
+            overflow: hidden;
+            z-index: 10;
+            transform: scaleX(-1);
+        }
+        video { width: 100%; height: 100%; object-fit: cover; }
+
+        #ui-panel {
+            position: absolute; top: 20px; right: 20px;
+            width: 260px;
+            background: rgba(20, 20, 20, 0.8);
+            backdrop-filter: blur(10px);
+            padding: 20px;
+            border-radius: 12px;
+            border: 1px solid rgba(255,255,255,0.1);
+            color: white;
+            z-index: 100;
+        }
+
+        h2 { margin: 0 0 15px 0; font-size: 18px; font-weight: 400; letter-spacing: 1px; }
+        .control-group { margin-bottom: 15px; }
+        label { display: block; font-size: 12px; color: #aaa; margin-bottom: 5px; }
+        
+        .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        button {
+            background: rgba(255,255,255,0.1);
+            border: 1px solid rgba(255,255,255,0.2);
+            color: white;
+            padding: 8px;
+            cursor: pointer;
+            border-radius: 4px;
+            transition: all 0.3s;
+        }
+        button:hover { background: rgba(0, 255, 179, 0.3); border-color: #00ffb3; }
+        button.active { background: #00ffb3; color: black; font-weight: bold; }
+
+        input[type="color"] { width: 100%; height: 35px; border: none; background: none; cursor: pointer; }
+
+        #fs-btn {
+            position: absolute; bottom: 20px; right: 20px;
+            background: transparent; border: 1px solid white;
+            color: white; width: 40px; height: 40px;
+            border-radius: 50%; cursor: pointer;
+            z-index: 100; display: flex; align-items: center; justify-content: center;
+        }
+
+        #loading {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: #00ffb3; font-size: 24px; pointer-events: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="canvas-container"></div>
+
+    <div id="video-container">
+        <video id="input-video" playsinline></video>
+    </div>
+
+    <div id="ui-panel">
+        <h2>粒子控制中心</h2>
+        
+        <div class="control-group">
+            <label>模型选择 (Patterns)</label>
+            <div class="btn-grid">
+                <!-- 2. 修复点：传入 this 对象 -->
+                <button onclick="changeShape('sphere', this)" class="active">球体</button>
+                <button onclick="changeShape('cube', this)">立方体</button>
+                <button onclick="changeShape('torus', this)">圆环</button>
+                <button onclick="changeShape('random', this)">星云</button>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label>粒子颜色 (Color)</label>
+            <input type="color" id="color-picker" value="#00ffb3">
+        </div>
+
+        <div class="control-group">
+            <label>当前状态</label>
+            <div id="status-text" style="color: #aaa; font-size: 14px;">等待摄像头...</div>
+        </div>
+    </div>
+
+    <button id="fs-btn" onclick="toggleFullScreen()">⛶</button>
+    <div id="loading">正在初始化视觉引擎...</div>
+
+    <!-- MediaPipe 库 -->
+    <script src="https://unpkg.com/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://unpkg.com/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <script>
+        // --- 1. Three.js 初始化 ---
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.FogExp2(0x000000, 0.001);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 30;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.getElementById('canvas-container').appendChild(renderer.domElement);
+
+        // --- 2. 粒子系统核心 ---
+        const particleCount = 15000;
+        const geometry = new THREE.BufferGeometry();
+        const positions = new Float32Array(particleCount * 3);
+        const targetPositions = new Float32Array(particleCount * 3);
+        
+        for (let i = 0; i < particleCount * 3; i++) {
+            positions[i] = (Math.random() - 0.5) * 100;
+            targetPositions[i] = positions[i];
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+        const textureLoader = new THREE.TextureLoader();
+        const sprite = textureLoader.load('https://threejs.org/examples/textures/sprites/disc.png');
+
+        const material = new THREE.PointsMaterial({
+            color: 0x00ffb3,
+            size: 0.3,
+            map: sprite,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- 3. 模型生成逻辑 ---
+        function getPointOnSphere() {
+            const u = Math.random();
+            const v = Math.random();
+            const theta = 2 * Math.PI * u;
+            const phi = Math.acos(2 * v - 1);
+            const r = 10;
+            return {
+                x: r * Math.sin(phi) * Math.cos(theta),
+                y: r * Math.sin(phi) * Math.sin(theta),
+                z: r * Math.cos(phi)
+            };
+        }
+
+        function getPointOnCube() {
+            const s = 12;
+            return {
+                x: (Math.random() - 0.5) * s,
+                y: (Math.random() - 0.5) * s,
+                z: (Math.random() - 0.5) * s
+            };
+        }
+
+        function getPointOnTorus() {
+            const u = Math.random() * Math.PI * 2;
+            const v = Math.random() * Math.PI * 2;
+            const R = 8;
+            const r = 3;
+            return {
+                x: (R + r * Math.cos(v)) * Math.cos(u),
+                y: (R + r * Math.cos(v)) * Math.sin(u),
+                z: r * Math.sin(v)
+            };
+        }
+
+        // 3. 修复点：函数接收 btn 参数
+        function changeShape(shape, btn) {
+            // 更新按钮状态
+            document.querySelectorAll('.btn-grid button').forEach(b => b.classList.remove('active'));
+            
+            // 修复：使用传入的 btn，而不是 event.target
+            if (btn) {
+                btn.classList.add('active');
+            }
+
+            for (let i = 0; i < particleCount; i++) {
+                let p;
+                if (shape === 'sphere') p = getPointOnSphere();
+                else if (shape === 'cube') p = getPointOnCube();
+                else if (shape === 'torus') p = getPointOnTorus();
+                else { // random
+                     p = { x: (Math.random()-0.5)*50, y: (Math.random()-0.5)*50, z: (Math.random()-0.5)*50 };
+                }
+
+                targetPositions[i * 3] = p.x;
+                targetPositions[i * 3 + 1] = p.y;
+                targetPositions[i * 3 + 2] = p.z;
+            }
+        }
+
+        // 初始化默认形状 (这里不传 btn，所以不需要高亮处理，因为HTML里默认已经有了active类)
+        changeShape('sphere', null);
+
+        // --- 4. 颜色交互 ---
+        document.getElementById('color-picker').addEventListener('input', (e) => {
+            material.color.set(e.target.value);
+        });
+
+        // --- 5. MediaPipe 手势识别逻辑 ---
+        const videoElement = document.getElementById('input-video');
+        const statusText = document.getElementById('status-text');
+        
+        let explosionFactor = 0;
+        let isHandDetected = false;
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        function onResults(results) {
+            document.getElementById('loading').style.display = 'none';
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                isHandDetected = true;
+                const landmarks = results.multiHandLandmarks[0];
+
+                const thumbTip = landmarks[4];
+                const indexTip = landmarks[8];
+                const distance = Math.sqrt(
+                    Math.pow(thumbTip.x - indexTip.x, 2) + 
+                    Math.pow(thumbTip.y - indexTip.y, 2)
+                );
+
+                const minClose = 0.05;
+                const maxOpen = 0.25;
+                
+                let normalized = (distance - minClose) / (maxOpen - minClose);
+                normalized = Math.max(0, Math.min(1, normalized));
+
+                if (normalized > 0.6) {
+                    statusText.innerText = "状态: 手掌张开 (扩散)";
+                    statusText.style.color = "#ff4d4d";
+                } else {
+                    statusText.innerText = "状态: 手势捏合 (聚合)";
+                    statusText.style.color = "#00ffb3";
+                }
+
+                explosionFactor += (normalized - explosionFactor) * 0.1;
+
+            } else {
+                isHandDetected = false;
+                statusText.innerText = "未检测到手部";
+                statusText.style.color = "#aaa";
+                explosionFactor += (0 - explosionFactor) * 0.05;
+            }
+        }
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 320,
+            height: 240
+        });
+        cameraUtils.start();
+
+        // --- 6. 动画循环 ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const positionsArr = particles.geometry.attributes.position.array;
+            
+            particles.rotation.y += 0.002;
+            particles.rotation.x += 0.001;
+
+            for (let i = 0; i < particleCount; i++) {
+                const ix = i * 3;
+                const iy = i * 3 + 1;
+                const iz = i * 3 + 2;
+
+                const tx = targetPositions[ix];
+                const ty = targetPositions[iy];
+                const tz = targetPositions[iz];
+                
+                const noiseX = (Math.random() - 0.5) * 50 * explosionFactor;
+                const noiseY = (Math.random() - 0.5) * 50 * explosionFactor;
+                const noiseZ = (Math.random() - 0.5) * 50 * explosionFactor;
+
+                const expansionScale = 1 + (explosionFactor * 3);
+
+                const destX = tx * expansionScale + noiseX;
+                const destY = ty * expansionScale + noiseY;
+                const destZ = tz * expansionScale + noiseZ;
+
+                positionsArr[ix] += (destX - positionsArr[ix]) * 0.1;
+                positionsArr[iy] += (destY - positionsArr[iy]) * 0.1;
+                positionsArr[iz] += (destZ - positionsArr[iz]) * 0.1;
+            }
+
+            particles.geometry.attributes.position.needsUpdate = true;
+            renderer.render(scene, camera);
+        }
+
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        function toggleFullScreen() {
+            if (!document.fullscreenElement) {
+                document.documentElement.requestFullscreen();
+            } else {
+                if (document.exitFullscreen) {
+                    document.exitFullscreen();
+                }
+            }
+        }
+    </script>
+</body>
+</html>
